@@ -355,7 +355,7 @@
                 return Task.FromResult(this.targetPartitionKeyRanges.ToList());
             }
 
-            public override Task<IReadOnlyList<PartitionKeyRange>> TryGetOverlappingRangesAsync(string collectionResourceId, Documents.Routing.Range<string> range, bool forceRefresh = false, CancellationToken cancellationToken = default)
+            public override Task<IReadOnlyList<PartitionKeyRange>> TryGetOverlappingRangesAsync(string collectionResourceId, Documents.Routing.Range<string> range, bool forceRefresh = false)
             {
                 throw new NotImplementedException();
             }

@@ -1080,6 +1080,127 @@ namespace Microsoft.Azure.Cosmos.FaultInjection.Tests
             return (writeRegions, readRegions);
         }
 
+        /// <summary>
+        /// Gateway-mode CT honor test. Injects ResponseDelay on ReadItem so the gateway
+        /// HTTP request hangs well past the operation-level CancellationToken; covers
+        /// the <c>CosmosHttpClientCore.SendHttpHelperAsync</c> retry loop and the
+        /// WebExceptionRetryPolicy backoff path that PR #5913 plumbed CT through.
+        /// </summary>
+        [TestMethod]
+        [Timeout(300000)]
+        [Owner("tomasvaron")]
+        [Description("Gateway-mode ReadItem with long ResponseDelay should honor the operation CancellationToken")]
+        public async Task FaultInjectionGateway_ResponseDelay_HonorsCancellationToken()
+        {
+            List<string> preferredRegions = new List<string>();
+            GlobalEndpointManager globalEndpointManager = this.client.ClientContext.DocumentClient.GlobalEndpointManager;
+            if (globalEndpointManager != null)
+            {
+                (List<string> writeRegions, List<string> readRegions) = await this.GetReadWriteEndpoints(globalEndpointManager);
+                for (int i = 0; i < readRegions.Count; i++)
+                {
+                    if (writeRegions != null && writeRegions.Contains(readRegions[i]))
+                    {
+                        preferredRegions.Add(readRegions[i]);
+                    }
+                    else
+                    {
+                        preferredRegions.Insert(0, readRegions[i]);
+                    }
+                }
+            }
+
+            Assert.IsTrue(
+                preferredRegions.Count >= 1,
+                "Test requires at least one region. Ensure the test account is configured.");
+
+            string ruleId = "gatewayDelayReadRule-" + Guid.NewGuid();
+            FaultInjectionRule delayRule = new FaultInjectionRuleBuilder(
+                id: ruleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.ReadItem)
+                    .WithRegion(preferredRegions[0])
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.ResponseDelay)
+                    .WithDelay(TimeSpan.FromSeconds(60))
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            delayRule.Disable();
+
+            FaultInjector faultInjector = new FaultInjector(new List<FaultInjectionRule> { delayRule });
+
+            CosmosClientOptions options = new CosmosClientOptions()
+            {
+                ConsistencyLevel = ConsistencyLevel.Session,
+                ConnectionMode = ConnectionMode.Gateway,
+                ApplicationPreferredRegions = preferredRegions,
+                FaultInjector = faultInjector,
+                Serializer = this.serializer,
+                RequestTimeout = TimeSpan.FromSeconds(3),
+            };
+
+            this.fiClient = new CosmosClient(this.connectionString, options);
+            this.fiDatabase = this.fiClient.GetDatabase(TestCommon.FaultInjectionDatabaseName);
+            this.fiContainer = this.fiDatabase.GetContainer(TestCommon.FaultInjectionContainerName);
+
+            const int cancellationBudgetSeconds = 5;
+            const int gracePeriodSeconds = 3;
+            using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(cancellationBudgetSeconds));
+
+            // Warm up the SDK before enabling FI + starting the stopwatch.
+            // The first request through a new CosmosClient pays for gateway endpoint discovery,
+            // AccountProperties fetch, CollectionCache fetch, and partition-key-range cache build.
+            // Without this warm-up, that cold-start latency lands inside the elapsedSeconds
+            // assertion below and can flake the test at the budget boundary.
+            try
+            {
+                await this.fiContainer.ReadItemAsync<FaultInjectionTestObject>(
+                    id: Guid.NewGuid().ToString(),
+                    partitionKey: new PartitionKey(Guid.NewGuid().ToString()));
+            }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                // Expected for a non-existent id; we only care that the cold-start work is done.
+            }
+
+            delayRule.Enable();
+
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            Exception observed = null;
+            try
+            {
+                await this.fiContainer.ReadItemAsync<FaultInjectionTestObject>(
+                    id: Guid.NewGuid().ToString(),
+                    partitionKey: new PartitionKey(Guid.NewGuid().ToString()),
+                    cancellationToken: cts.Token);
+            }
+            catch (Exception ex)
+            {
+                observed = ex;
+            }
+            finally
+            {
+                sw.Stop();
+                delayRule.Disable();
+            }
+
+            long elapsedSeconds = sw.ElapsedMilliseconds / 1000;
+            Assert.IsTrue(
+                elapsedSeconds <= cancellationBudgetSeconds + gracePeriodSeconds,
+                $"Gateway ReadItem ran for {elapsedSeconds}s under a {cancellationBudgetSeconds}s CT "
+                + $"(allowed <= {cancellationBudgetSeconds + gracePeriodSeconds}s). "
+                + $"Rule hits: {delayRule.GetHitCount()}. "
+                + $"Observed: {observed?.GetType().FullName ?? "<none>"}.");
+
+            Assert.IsNotNull(observed, "Expected the operation to be cancelled.");
+            Assert.IsTrue(
+                observed is OperationCanceledException
+                || (observed is AggregateException agg && agg.InnerExceptions.All(e => e is OperationCanceledException)),
+                $"Expected OperationCanceledException, got {observed.GetType().FullName}: {observed.Message}");
+        }
+
         private void ValidateHitCount(FaultInjectionRule rule, long expectedHitCount)
         {
             Assert.AreEqual(expectedHitCount, rule.GetHitCount());

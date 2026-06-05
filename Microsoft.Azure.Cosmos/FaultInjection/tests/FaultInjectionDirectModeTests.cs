@@ -1946,6 +1946,22 @@ namespace Microsoft.Azure.Cosmos.FaultInjection.Tests
 
             using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(cancellationBudgetSeconds));
 
+            // Warm up the SDK before enabling FI + starting the stopwatch.
+            // The first request through a new CosmosClient pays for region-endpoint discovery,
+            // CollectionCache fetch, partition-key-range cache build, and Direct-mode channel open.
+            // Without this warm-up, that cold-start latency can show up inside the elapsedSeconds
+            // assertion below and cause flaky failures at the budget boundary.
+            try
+            {
+                await this.fiContainer.ReadItemAsync<FaultInjectionTestObject>(
+                    id: Guid.NewGuid().ToString(),
+                    partitionKey: new PartitionKey(Guid.NewGuid().ToString()));
+            }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                // Expected for a non-existent id; we only care that the cold-start work is done.
+            }
+
             queryLeaseNotFoundRule.Enable();
             readLeaseNotFoundRule.Enable();
             secondaryQueryDelayRule.Enable();
@@ -2010,6 +2026,639 @@ namespace Microsoft.Azure.Cosmos.FaultInjection.Tests
             List<string> writeRegions = accountProperties.WritableRegions.Select(region => region.Name).ToList();
             List<string> readRegions = accountProperties.ReadableRegions.Select(region => region.Name).ToList();
             return (writeRegions, readRegions);
+        }
+
+        // -----------------------------------------------------------------------------
+        // CancellationToken-honor regression suite (PR #5913 — Costco incident 21000001041367)
+        //
+        // These tests validate that the SDK surfaces OperationCanceledException within the
+        // caller's CT deadline across the retry/backoff/metadata paths that were leaking
+        // long stalls in the customer's diagnostics. Each test pairs one fault-injection
+        // trigger with one operation surface, on top of the LeaseNotFound test above.
+        // -----------------------------------------------------------------------------
+
+        /// <summary>
+        /// Drives the SDK into the PartitionKeyRangeCache refresh path by injecting
+        /// PartitionIsSplitting (410/1007) in the primary region while parking the
+        /// failed-over secondary on a long ResponseDelay. This is the closest deterministic
+        /// reproducer of the Costco "stall during partition merge" pattern that motivated
+        /// the PartitionKeyRangeCache CT-plumbing in PR #5913.
+        /// </summary>
+        [TestMethod]
+        [Timeout(300000)]
+        [Owner("tomasvaron")]
+        [Description("Query with 410/1007 in primary and long delay in secondary should honor the operation CancellationToken (PKRangeCache refresh path)")]
+        public async Task FaultInjectionPartitionIsSplitting_QueryHonorsCancellationToken()
+        {
+            await this.RunReadCancellationScenarioAsync(
+                primaryServerError: FaultInjectionServerErrorType.PartitionIsSplitting,
+                useQuery: true);
+        }
+
+        /// <summary>
+        /// Pure mid-flight stall: a single ResponseDelay rule on the primary region holds
+        /// the in-flight ReadItem open well past the CT. There is no fan-out, no
+        /// metadata refresh, no cross-region retry — just an unresponsive backend, which
+        /// is the simplest form of the customer's "transport request pipelined instantly,
+        /// no forward progress" diagnostic.
+        /// </summary>
+        [TestMethod]
+        [Timeout(300000)]
+        [Owner("tomasvaron")]
+        [Description("ReadItem with long ResponseDelay should surface OperationCanceledException within the CT budget")]
+        public async Task FaultInjectionResponseDelay_ReadItemHonorsCancellationToken()
+        {
+            (FaultInjectionRule, FaultInjectionRule) regions = await this.GetTwoRegionsAsync();
+
+            string ruleId = "responseDelayReadRule-" + Guid.NewGuid();
+            FaultInjectionRule responseDelayRule = new FaultInjectionRuleBuilder(
+                id: ruleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.ReadItem)
+                    .WithRegion(regions.Item1.GetCondition().GetRegion())
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.ResponseDelay)
+                    .WithDelay(TimeSpan.FromSeconds(60))
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            responseDelayRule.Disable();
+
+            await this.RunReadCancellationWithRulesAsync(
+                preferredRegions: new List<string> { regions.Item1.GetCondition().GetRegion(), regions.Item2.GetCondition().GetRegion() },
+                rules: new List<FaultInjectionRule> { responseDelayRule },
+                useQuery: false);
+        }
+
+        /// <summary>
+        /// Exercises ResourceThrottleRetryPolicy end-to-end: inject 429s repeatedly on
+        /// ReadItem. The default policy retries with growing backoffs (up to 60s total);
+        /// the operation-level CT must pre-empt one of those waits and surface OCE within
+        /// the CT budget.
+        /// </summary>
+        [TestMethod]
+        [Timeout(300000)]
+        [Owner("tomasvaron")]
+        [Description("ReadItem under sustained 429 throttling should honor the operation CancellationToken across ResourceThrottleRetryPolicy backoffs")]
+        public async Task FaultInjectionThrottle_ReadItemHonorsCancellationToken()
+        {
+            (FaultInjectionRule, FaultInjectionRule) regions = await this.GetTwoRegionsAsync();
+
+            string ruleId = "throttleReadRule-" + Guid.NewGuid();
+            FaultInjectionRule throttleRule = new FaultInjectionRuleBuilder(
+                id: ruleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.ReadItem)
+                    .WithRegion(regions.Item1.GetCondition().GetRegion())
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.TooManyRequests)
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            throttleRule.Disable();
+
+            string secondaryRuleId = "throttleReadSecondaryDelayRule-" + Guid.NewGuid();
+            FaultInjectionRule secondaryDelayRule = new FaultInjectionRuleBuilder(
+                id: secondaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.ReadItem)
+                    .WithRegion(regions.Item2.GetCondition().GetRegion())
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.ResponseDelay)
+                    .WithDelay(TimeSpan.FromSeconds(120))
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            secondaryDelayRule.Disable();
+
+            await this.RunReadCancellationWithRulesAsync(
+                preferredRegions: new List<string> { regions.Item1.GetCondition().GetRegion(), regions.Item2.GetCondition().GetRegion() },
+                rules: new List<FaultInjectionRule> { throttleRule, secondaryDelayRule },
+                useQuery: false);
+        }
+
+        /// <summary>
+        /// Write-path twin of <see cref="FaultInjectionLeaseNotFound_FeedIteratorHonorsCancellationToken"/>:
+        /// inject Gone (410) on CreateItem in primary + delay in secondary so cross-region
+        /// retry for writes must also honor the CT.
+        /// </summary>
+        [TestMethod]
+        [Timeout(300000)]
+        [Owner("tomasvaron")]
+        [Description("CreateItem with 410 in primary and long delay in secondary should honor the operation CancellationToken (write-path cross-region retry)")]
+        public async Task FaultInjectionGone_CreateItemHonorsCancellationToken()
+        {
+            (FaultInjectionRule, FaultInjectionRule) regions = await this.GetTwoRegionsAsync();
+            string primary = regions.Item1.GetCondition().GetRegion();
+            string secondary = regions.Item2.GetCondition().GetRegion();
+
+            string primaryRuleId = "createGoneRule-" + Guid.NewGuid();
+            FaultInjectionRule primaryGoneRule = new FaultInjectionRuleBuilder(
+                id: primaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.CreateItem)
+                    .WithRegion(primary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.Gone)
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            primaryGoneRule.Disable();
+
+            string secondaryRuleId = "createSecondaryDelayRule-" + Guid.NewGuid();
+            FaultInjectionRule secondaryDelayRule = new FaultInjectionRuleBuilder(
+                id: secondaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.CreateItem)
+                    .WithRegion(secondary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.ResponseDelay)
+                    .WithDelay(TimeSpan.FromSeconds(120))
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            secondaryDelayRule.Disable();
+
+            await this.RunCreateItemCancellationAsync(
+                preferredRegions: new List<string> { primary, secondary },
+                rules: new List<FaultInjectionRule> { primaryGoneRule, secondaryDelayRule });
+        }
+
+        /// <summary>
+        /// Bulk-path twin: AllowBulkExecution=true with LeaseNotFound in primary + delay in
+        /// secondary. Validates BulkExecutionRetryPolicy CT honor end-to-end.
+        /// </summary>
+        [TestMethod]
+        [Timeout(300000)]
+        [Owner("tomasvaron")]
+        [Description("Bulk CreateItem with 410/1022 in primary and long delay in secondary should honor the operation CancellationToken")]
+        public async Task FaultInjectionBulkLeaseNotFound_HonorsCancellationToken()
+        {
+            (FaultInjectionRule, FaultInjectionRule) regions = await this.GetTwoRegionsAsync();
+            string primary = regions.Item1.GetCondition().GetRegion();
+            string secondary = regions.Item2.GetCondition().GetRegion();
+
+            string primaryRuleId = "bulkLeaseNotFoundRule-" + Guid.NewGuid();
+            FaultInjectionRule primaryRule = new FaultInjectionRuleBuilder(
+                id: primaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.CreateItem)
+                    .WithRegion(primary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.LeaseNotFound)
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            primaryRule.Disable();
+
+            string secondaryRuleId = "bulkSecondaryDelayRule-" + Guid.NewGuid();
+            FaultInjectionRule secondaryDelayRule = new FaultInjectionRuleBuilder(
+                id: secondaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.CreateItem)
+                    .WithRegion(secondary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.ResponseDelay)
+                    .WithDelay(TimeSpan.FromSeconds(120))
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            secondaryDelayRule.Disable();
+
+            FaultInjector faultInjector = new FaultInjector(new List<FaultInjectionRule> { primaryRule, secondaryDelayRule });
+
+            CosmosClientOptions options = new CosmosClientOptions()
+            {
+                ConsistencyLevel = ConsistencyLevel.Session,
+                ApplicationPreferredRegions = new List<string> { primary, secondary },
+                FaultInjector = faultInjector,
+                Serializer = this.serializer,
+                AllowBulkExecution = true,
+                RequestTimeout = TimeSpan.FromSeconds(3),
+            };
+
+            this.fiClient = new CosmosClient(this.connectionString, options);
+            this.fiDatabase = this.fiClient.GetDatabase(TestCommon.FaultInjectionDatabaseName);
+            this.fiContainer = this.fiDatabase.GetContainer(TestCommon.FaultInjectionContainerName);
+
+            const int cancellationBudgetSeconds = 5;
+            const int gracePeriodSeconds = 3;
+            using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(cancellationBudgetSeconds));
+
+            primaryRule.Enable();
+            secondaryDelayRule.Enable();
+
+            Stopwatch sw = Stopwatch.StartNew();
+            Exception observed = null;
+            try
+            {
+                List<Task> bulkTasks = new List<Task>();
+                for (int i = 0; i < 10; i++)
+                {
+                    FaultInjectionTestObject item = new FaultInjectionTestObject { Id = Guid.NewGuid().ToString(), Pk = Guid.NewGuid().ToString() };
+                    bulkTasks.Add(this.fiContainer.CreateItemAsync(item, new PartitionKey(item.Pk), cancellationToken: cts.Token));
+                }
+
+                await Task.WhenAll(bulkTasks);
+            }
+            catch (Exception ex)
+            {
+                observed = ex;
+            }
+            finally
+            {
+                sw.Stop();
+                primaryRule.Disable();
+                secondaryDelayRule.Disable();
+            }
+
+            long elapsedSeconds = sw.ElapsedMilliseconds / 1000;
+            Assert.IsTrue(
+                elapsedSeconds <= cancellationBudgetSeconds + gracePeriodSeconds,
+                $"Bulk operation ran for {elapsedSeconds}s under a {cancellationBudgetSeconds}s CT "
+                + $"(allowed <= {cancellationBudgetSeconds + gracePeriodSeconds}s). "
+                + $"Primary hits: {primaryRule.GetHitCount()}, secondary hits: {secondaryDelayRule.GetHitCount()}. "
+                + $"Observed: {observed?.GetType().FullName ?? "<none>"}.");
+
+            Assert.IsNotNull(observed, "Expected the bulk operation to be cancelled.");
+            Assert.IsTrue(
+                this.IsCancellationException(observed),
+                $"Expected OperationCanceledException, got {observed.GetType().FullName}: {observed.Message}");
+        }
+
+        /// <summary>
+        /// ChangeFeed iterator with LeaseNotFound in primary + delay in secondary.
+        /// Validates CT honor across the change-feed pagination boundary, which uses the
+        /// same NetworkAttachedDocumentContainer paths fixed in this PR.
+        /// </summary>
+        [TestMethod]
+        [Timeout(300000)]
+        [Owner("tomasvaron")]
+        [Description("ChangeFeed iterator with 410/1022 in primary and long delay in secondary should honor the operation CancellationToken")]
+        public async Task FaultInjectionChangeFeed_HonorsCancellationToken()
+        {
+            (FaultInjectionRule, FaultInjectionRule) regions = await this.GetTwoRegionsAsync();
+            string primary = regions.Item1.GetCondition().GetRegion();
+            string secondary = regions.Item2.GetCondition().GetRegion();
+
+            string primaryRuleId = "cfLeaseNotFoundRule-" + Guid.NewGuid();
+            FaultInjectionRule primaryRule = new FaultInjectionRuleBuilder(
+                id: primaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.ReadFeed)
+                    .WithRegion(primary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.LeaseNotFound)
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            primaryRule.Disable();
+
+            string secondaryRuleId = "cfSecondaryDelayRule-" + Guid.NewGuid();
+            FaultInjectionRule secondaryDelayRule = new FaultInjectionRuleBuilder(
+                id: secondaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.ReadFeed)
+                    .WithRegion(secondary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.ResponseDelay)
+                    .WithDelay(TimeSpan.FromSeconds(120))
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            secondaryDelayRule.Disable();
+
+            FaultInjector faultInjector = new FaultInjector(new List<FaultInjectionRule> { primaryRule, secondaryDelayRule });
+
+            CosmosClientOptions options = new CosmosClientOptions()
+            {
+                ConsistencyLevel = ConsistencyLevel.Session,
+                ApplicationPreferredRegions = new List<string> { primary, secondary },
+                FaultInjector = faultInjector,
+                Serializer = this.serializer,
+                RequestTimeout = TimeSpan.FromSeconds(3),
+            };
+
+            this.fiClient = new CosmosClient(this.connectionString, options);
+            this.fiDatabase = this.fiClient.GetDatabase(TestCommon.FaultInjectionDatabaseName);
+            this.fiContainer = this.fiDatabase.GetContainer(TestCommon.FaultInjectionContainerName);
+
+            const int cancellationBudgetSeconds = 5;
+            const int gracePeriodSeconds = 3;
+            using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(cancellationBudgetSeconds));
+
+            primaryRule.Enable();
+            secondaryDelayRule.Enable();
+
+            FeedIterator<FaultInjectionTestObject> cfIterator = this.fiContainer.GetChangeFeedIterator<FaultInjectionTestObject>(
+                ChangeFeedStartFrom.Beginning(),
+                ChangeFeedMode.Incremental);
+
+            Stopwatch sw = Stopwatch.StartNew();
+            Exception observed = null;
+            try
+            {
+                while (cfIterator.HasMoreResults)
+                {
+                    await cfIterator.ReadNextAsync(cts.Token);
+                }
+            }
+            catch (Exception ex)
+            {
+                observed = ex;
+            }
+            finally
+            {
+                sw.Stop();
+                primaryRule.Disable();
+                secondaryDelayRule.Disable();
+            }
+
+            long elapsedSeconds = sw.ElapsedMilliseconds / 1000;
+            Assert.IsTrue(
+                elapsedSeconds <= cancellationBudgetSeconds + gracePeriodSeconds,
+                $"ChangeFeed ran for {elapsedSeconds}s under a {cancellationBudgetSeconds}s CT "
+                + $"(allowed <= {cancellationBudgetSeconds + gracePeriodSeconds}s). "
+                + $"Primary hits: {primaryRule.GetHitCount()}, secondary hits: {secondaryDelayRule.GetHitCount()}. "
+                + $"Observed: {observed?.GetType().FullName ?? "<none>"}.");
+
+            Assert.IsNotNull(observed, "Expected the ChangeFeed operation to be cancelled.");
+            Assert.IsTrue(
+                this.IsCancellationException(observed),
+                $"Expected OperationCanceledException, got {observed.GetType().FullName}: {observed.Message}");
+        }
+
+        // -----------------------------------------------------------------------------
+        // Helpers for the CT-honor regression suite. Kept private to this file so they
+        // don't intrude on the broader test surface.
+        // -----------------------------------------------------------------------------
+
+        /// <summary>
+        /// Returns two distinct preferred regions wrapped as throw-away
+        /// <see cref="FaultInjectionRule"/> placeholders solely so each can carry its
+        /// region name as a tuple value. The placeholder rules are never enabled and
+        /// never registered with a FaultInjector — callers re-use only the region
+        /// strings via <c>.GetCondition().GetRegion()</c>.
+        /// </summary>
+        private async Task<(FaultInjectionRule primary, FaultInjectionRule secondary)> GetTwoRegionsAsync()
+        {
+            List<string> preferredRegions = new List<string>();
+            GlobalEndpointManager globalEndpointManager = this.client.DocumentClient.GlobalEndpointManager;
+            if (globalEndpointManager != null)
+            {
+                (List<string> writeRegions, List<string> readRegions) = await this.GetReadWriteEndpoints(globalEndpointManager);
+                for (int i = 0; i < readRegions.Count; i++)
+                {
+                    if (writeRegions != null && writeRegions.Contains(readRegions[i]))
+                    {
+                        preferredRegions.Add(readRegions[i]);
+                    }
+                    else
+                    {
+                        preferredRegions.Insert(0, readRegions[i]);
+                    }
+                }
+            }
+
+            Assert.IsTrue(
+                preferredRegions.Count >= 2,
+                "Test requires at least two regions so cross-region retry has somewhere to fail over to. "
+                + "Ensure the test account has at least two regions configured.");
+
+            FaultInjectionRule MakePlaceholder(string region) => new FaultInjectionRuleBuilder(
+                id: "placeholder-" + Guid.NewGuid(),
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(FaultInjectionOperationType.ReadItem)
+                    .WithRegion(region)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.Gone).Build())
+                .Build();
+
+            return (MakePlaceholder(preferredRegions[0]), MakePlaceholder(preferredRegions[1]));
+        }
+
+        /// <summary>
+        /// Read/Query CT-honor scenario with primary error + secondary delay (the
+        /// pattern of the existing LeaseNotFound test). One rule per region per
+        /// operation type so the SDK has nowhere to succeed within the CT window.
+        /// </summary>
+        private async Task RunReadCancellationScenarioAsync(
+            FaultInjectionServerErrorType primaryServerError,
+            bool useQuery)
+        {
+            (FaultInjectionRule, FaultInjectionRule) regions = await this.GetTwoRegionsAsync();
+            string primary = regions.Item1.GetCondition().GetRegion();
+            string secondary = regions.Item2.GetCondition().GetRegion();
+
+            FaultInjectionOperationType opType = useQuery ? FaultInjectionOperationType.QueryItem : FaultInjectionOperationType.ReadItem;
+
+            string primaryRuleId = $"primary-{primaryServerError}-{Guid.NewGuid()}";
+            FaultInjectionRule primaryRule = new FaultInjectionRuleBuilder(
+                id: primaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(opType)
+                    .WithRegion(primary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(primaryServerError)
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            primaryRule.Disable();
+
+            string secondaryRuleId = $"secondary-delay-{Guid.NewGuid()}";
+            FaultInjectionRule secondaryRule = new FaultInjectionRuleBuilder(
+                id: secondaryRuleId,
+                condition: new FaultInjectionConditionBuilder()
+                    .WithOperationType(opType)
+                    .WithRegion(secondary)
+                    .Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.ResponseDelay)
+                    .WithDelay(TimeSpan.FromSeconds(120))
+                    .WithTimes(int.MaxValue)
+                    .Build())
+                .WithDuration(TimeSpan.FromMinutes(5))
+                .Build();
+            secondaryRule.Disable();
+
+            await this.RunReadCancellationWithRulesAsync(
+                preferredRegions: new List<string> { primary, secondary },
+                rules: new List<FaultInjectionRule> { primaryRule, secondaryRule },
+                useQuery: useQuery);
+        }
+
+        /// <summary>
+        /// Final-stage helper for ReadItem / Query CT-honor tests: spins up a
+        /// fault-injected client, enables the rules, runs the operation under a short
+        /// CT, and asserts OperationCanceledException arrives within the budget.
+        /// </summary>
+        private async Task RunReadCancellationWithRulesAsync(
+            List<string> preferredRegions,
+            List<FaultInjectionRule> rules,
+            bool useQuery)
+        {
+            FaultInjector faultInjector = new FaultInjector(rules);
+
+            CosmosClientOptions options = new CosmosClientOptions()
+            {
+                ConsistencyLevel = ConsistencyLevel.Session,
+                ApplicationPreferredRegions = preferredRegions,
+                FaultInjector = faultInjector,
+                Serializer = this.serializer,
+                RequestTimeout = TimeSpan.FromSeconds(3),
+            };
+
+            this.fiClient = new CosmosClient(this.connectionString, options);
+            this.fiDatabase = this.fiClient.GetDatabase(TestCommon.FaultInjectionDatabaseName);
+            this.fiContainer = this.fiDatabase.GetContainer(TestCommon.FaultInjectionContainerName);
+
+            const int cancellationBudgetSeconds = 5;
+            const int gracePeriodSeconds = 3;
+            using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(cancellationBudgetSeconds));
+
+            foreach (FaultInjectionRule rule in rules)
+            {
+                rule.Enable();
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            Exception observed = null;
+            try
+            {
+                if (useQuery)
+                {
+                    FeedIterator<FaultInjectionTestObject> feedIterator = this.fiContainer.GetItemQueryIterator<FaultInjectionTestObject>(
+                        "SELECT TOP 1 c.id FROM c WHERE c.pk != '' ORDER BY c.pk ASC");
+                    while (feedIterator.HasMoreResults)
+                    {
+                        await feedIterator.ReadNextAsync(cts.Token);
+                    }
+                }
+                else
+                {
+                    await this.fiContainer.ReadItemAsync<FaultInjectionTestObject>(
+                        id: Guid.NewGuid().ToString(),
+                        partitionKey: new PartitionKey(Guid.NewGuid().ToString()),
+                        cancellationToken: cts.Token);
+                }
+            }
+            catch (Exception ex)
+            {
+                observed = ex;
+            }
+            finally
+            {
+                sw.Stop();
+                foreach (FaultInjectionRule rule in rules)
+                {
+                    rule.Disable();
+                }
+            }
+
+            long elapsedSeconds = sw.ElapsedMilliseconds / 1000;
+            long totalHits = rules.Sum(r => r.GetHitCount());
+
+            Assert.IsTrue(
+                totalHits > 0,
+                $"No fault injection rules fired (total hits = {totalHits}); test setup is invalid.");
+
+            Assert.IsTrue(
+                elapsedSeconds <= cancellationBudgetSeconds + gracePeriodSeconds,
+                $"Operation ran for {elapsedSeconds}s under a {cancellationBudgetSeconds}s CT "
+                + $"(allowed <= {cancellationBudgetSeconds + gracePeriodSeconds}s). "
+                + $"Total rule hits: {totalHits}. "
+                + $"Observed: {observed?.GetType().FullName ?? "<none>"}.");
+
+            Assert.IsNotNull(observed, "Expected the operation to be cancelled, but it completed normally.");
+            Assert.IsTrue(
+                this.IsCancellationException(observed),
+                $"Expected OperationCanceledException, got {observed.GetType().FullName}: {observed.Message}");
+        }
+
+        /// <summary>
+        /// Final-stage helper for CreateItem CT-honor tests.
+        /// </summary>
+        private async Task RunCreateItemCancellationAsync(
+            List<string> preferredRegions,
+            List<FaultInjectionRule> rules)
+        {
+            FaultInjector faultInjector = new FaultInjector(rules);
+
+            CosmosClientOptions options = new CosmosClientOptions()
+            {
+                ConsistencyLevel = ConsistencyLevel.Session,
+                ApplicationPreferredRegions = preferredRegions,
+                FaultInjector = faultInjector,
+                Serializer = this.serializer,
+                RequestTimeout = TimeSpan.FromSeconds(3),
+            };
+
+            this.fiClient = new CosmosClient(this.connectionString, options);
+            this.fiDatabase = this.fiClient.GetDatabase(TestCommon.FaultInjectionDatabaseName);
+            this.fiContainer = this.fiDatabase.GetContainer(TestCommon.FaultInjectionContainerName);
+
+            const int cancellationBudgetSeconds = 5;
+            const int gracePeriodSeconds = 3;
+            using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(cancellationBudgetSeconds));
+
+            foreach (FaultInjectionRule rule in rules)
+            {
+                rule.Enable();
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            Exception observed = null;
+            try
+            {
+                FaultInjectionTestObject item = new FaultInjectionTestObject { Id = Guid.NewGuid().ToString(), Pk = Guid.NewGuid().ToString() };
+                await this.fiContainer.CreateItemAsync(item, new PartitionKey(item.Pk), cancellationToken: cts.Token);
+            }
+            catch (Exception ex)
+            {
+                observed = ex;
+            }
+            finally
+            {
+                sw.Stop();
+                foreach (FaultInjectionRule rule in rules)
+                {
+                    rule.Disable();
+                }
+            }
+
+            long elapsedSeconds = sw.ElapsedMilliseconds / 1000;
+            long totalHits = rules.Sum(r => r.GetHitCount());
+
+            Assert.IsTrue(
+                totalHits > 0,
+                $"No fault injection rules fired (total hits = {totalHits}); test setup is invalid.");
+
+            Assert.IsTrue(
+                elapsedSeconds <= cancellationBudgetSeconds + gracePeriodSeconds,
+                $"CreateItem ran for {elapsedSeconds}s under a {cancellationBudgetSeconds}s CT "
+                + $"(allowed <= {cancellationBudgetSeconds + gracePeriodSeconds}s). "
+                + $"Total rule hits: {totalHits}. "
+                + $"Observed: {observed?.GetType().FullName ?? "<none>"}.");
+
+            Assert.IsNotNull(observed, "Expected CreateItem to be cancelled.");
+            Assert.IsTrue(
+                this.IsCancellationException(observed),
+                $"Expected OperationCanceledException, got {observed.GetType().FullName}: {observed.Message}");
+        }
+
+        private bool IsCancellationException(Exception ex)
+        {
+            return ex is OperationCanceledException
+                || (ex is AggregateException agg && agg.InnerExceptions.All(this.IsCancellationException));
         }
 
         private void ValidateHitCount(FaultInjectionRule rule, long expectedHitCount)

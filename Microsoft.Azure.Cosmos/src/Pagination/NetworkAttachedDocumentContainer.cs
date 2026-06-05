@@ -183,8 +183,7 @@ namespace Microsoft.Azure.Cosmos.Pagination
                     _ = await this.cosmosQueryClient.TryGetOverlappingRangesAsync(
                         resourceId,
                         FeedRangeEpk.FullRange.Range,
-                        forceRefresh: true,
-                        cancellationToken: cancellationToken);
+                        forceRefresh: true);
 
                     return TryCatch.FromResult();
                 }
